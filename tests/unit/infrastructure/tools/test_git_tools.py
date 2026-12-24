@@ -8,13 +8,19 @@ Tests GitTool and GitHubTool functionality including:
 - GitHub API operations (mocked)
 """
 
+import io
 import json
+import urllib.error
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from taskforce.core.interfaces.tools import ApprovalRiskLevel
-from taskforce.infrastructure.tools.native.git_tools import GitHubTool, GitTool
+from taskforce.infrastructure.tools.native.git_tools import (
+    GitHubTool,
+    GitTool,
+    _redact_token,
+)
 
 # ---------------------------------------------------------------------------
 # GitTool tests
@@ -56,9 +62,7 @@ class TestGitToolMetadata:
         assert tool.supports_parallelism is False
 
     def test_get_approval_preview_push(self, tool):
-        preview = tool.get_approval_preview(
-            operation="push", remote="origin", branch="main"
-        )
+        preview = tool.get_approval_preview(operation="push", remote="origin", branch="main")
         assert "push" in preview.lower()
         assert "origin" in preview
         assert "main" in preview
@@ -90,9 +94,7 @@ class TestGitToolValidation:
         assert valid is False
         assert "rebase" in error
 
-    @pytest.mark.parametrize(
-        "op", ["init", "add", "commit", "push", "status", "clone", "remote"]
-    )
+    @pytest.mark.parametrize("op", ["init", "add", "commit", "push", "status", "clone", "remote"])
     def test_all_valid_operations(self, tool, op):
         valid, error = tool.validate_params(operation=op)
         assert valid is True
@@ -128,9 +130,7 @@ class TestGitToolExecution:
             mock_proc.returncode = 0
             mock_create.return_value = mock_proc
 
-            result = await tool.execute(
-                operation="init", repo_path=str(tmp_path), branch="develop"
-            )
+            result = await tool.execute(operation="init", repo_path=str(tmp_path), branch="develop")
 
             assert result["success"] is True
             assert "-b" in result["command"]
@@ -243,9 +243,7 @@ class TestGitToolExecution:
         """Test git clone with URL."""
         with patch("asyncio.create_subprocess_exec") as mock_create:
             mock_proc = AsyncMock()
-            mock_proc.communicate = AsyncMock(
-                return_value=(b"Cloning into 'repo'...\n", b"")
-            )
+            mock_proc.communicate = AsyncMock(return_value=(b"Cloning into 'repo'...\n", b""))
             mock_proc.returncode = 0
             mock_create.return_value = mock_proc
 
@@ -280,9 +278,7 @@ class TestGitToolExecution:
 
     async def test_git_remote_add_requires_url(self, tool, tmp_path):
         """Test that git remote add requires a URL."""
-        result = await tool.execute(
-            operation="remote", repo_path=str(tmp_path), action="add"
-        )
+        result = await tool.execute(operation="remote", repo_path=str(tmp_path), action="add")
         assert result["success"] is False
         assert "url" in result["error"].lower()
 
@@ -306,9 +302,7 @@ class TestGitToolExecution:
 
     async def test_git_remote_set_url_requires_url(self, tool, tmp_path):
         """Test that git remote set-url requires a URL."""
-        result = await tool.execute(
-            operation="remote", repo_path=str(tmp_path), action="set_url"
-        )
+        result = await tool.execute(operation="remote", repo_path=str(tmp_path), action="set_url")
         assert result["success"] is False
         assert "url" in result["error"].lower()
 
@@ -322,18 +316,14 @@ class TestGitToolExecution:
             mock_proc.returncode = 0
             mock_create.return_value = mock_proc
 
-            result = await tool.execute(
-                operation="remote", repo_path=str(tmp_path), action="list"
-            )
+            result = await tool.execute(operation="remote", repo_path=str(tmp_path), action="list")
 
             assert result["success"] is True
             assert "remote -v" in result["command"]
 
     async def test_git_remote_unknown_action(self, tool, tmp_path):
         """Test git remote with unknown action."""
-        result = await tool.execute(
-            operation="remote", repo_path=str(tmp_path), action="remove"
-        )
+        result = await tool.execute(operation="remote", repo_path=str(tmp_path), action="remove")
         assert result["success"] is False
         assert "unknown" in result["error"].lower()
 
@@ -345,9 +335,7 @@ class TestGitToolExecution:
 
     async def test_repo_path_not_exists(self, tool):
         """Test with non-existent repo path for non-clone/init operations."""
-        result = await tool.execute(
-            operation="status", repo_path="/nonexistent/path/to/repo"
-        )
+        result = await tool.execute(operation="status", repo_path="/nonexistent/path/to/repo")
         assert result["success"] is False
         assert "does not exist" in result["error"]
 
@@ -459,9 +447,7 @@ class TestGitHubToolExecution:
                 mock_resp.__exit__ = MagicMock(return_value=False)
                 mock_urlopen.return_value = mock_resp
 
-                result = await tool.execute(
-                    action="create_repo", name="test-repo", private=True
-                )
+                result = await tool.execute(action="create_repo", name="test-repo", private=True)
 
                 assert result["success"] is True
                 assert result["repo_full_name"] == "user/test-repo"
@@ -480,3 +466,89 @@ class TestGitHubToolExecution:
             result = await tool.execute(action="fork_repo")
             assert result["success"] is False
             assert "unknown" in result["error"].lower()
+
+
+# ---------------------------------------------------------------------------
+# GitHubTool token redaction (#287)
+# ---------------------------------------------------------------------------
+
+
+class TestGitHubToolTokenRedaction:
+    """HTTP errors must not write the GitHub token into logs or results."""
+
+    TOKEN = "ghp_SuperSecretTokenForTests1234567890"
+
+    @pytest.fixture
+    def tool(self):
+        return GitHubTool()
+
+    @staticmethod
+    def _http_error(body: bytes | None = None, msg: str = "Unauthorized"):
+        return urllib.error.HTTPError(
+            "https://api.github.com/user/repos", 401, msg, {}, io.BytesIO(body) if body else None
+        )
+
+    async def test_http_error_body_token_not_logged(self, tool):
+        """A token echoed in an HTTP error body is redacted before logging."""
+        from structlog.testing import capture_logs
+
+        body = json.dumps(
+            {"message": f"Bad credentials for Authorization: Bearer {self.TOKEN}"}
+        ).encode()
+        with patch.dict("os.environ", {"GITHUB_TOKEN": self.TOKEN}, clear=True):
+            with patch("urllib.request.urlopen", side_effect=self._http_error(body)):
+                with capture_logs() as logs:
+                    result = await tool.execute(action="create_repo", name="test-repo")
+
+        logged = json.dumps(logs, default=str)
+        assert self.TOKEN not in logged
+        assert "[REDACTED]" in logged
+        assert self.TOKEN not in json.dumps(result, default=str)
+        assert "[REDACTED]" in result["error"]
+
+    async def test_http_error_string_token_not_logged(self, tool):
+        """A token inside str(HTTPError) is redacted when the body is unreadable."""
+
+        class _UnreadableBodyError(urllib.error.HTTPError):
+            def read(self):
+                raise OSError("body already closed")
+
+        err = _UnreadableBodyError(
+            "https://api.github.com/user/repos",
+            401,
+            f"Unauthorized: Bearer {self.TOKEN}",
+            {},
+            None,
+        )
+        with patch.dict("os.environ", {"GITHUB_TOKEN": self.TOKEN}, clear=True):
+            with patch("urllib.request.urlopen", side_effect=err):
+                result = await tool.execute(action="list_repos")
+
+        assert self.TOKEN not in json.dumps(result, default=str)
+        assert "[REDACTED]" in result["error"]
+
+    async def test_outer_http_error_detail_redacted(self, tool):
+        """An HTTPError that reaches the outer handler is redacted before logging."""
+        from structlog.testing import capture_logs
+
+        body = json.dumps({"message": f"echo Authorization: Bearer {self.TOKEN}"}).encode()
+        with patch.dict("os.environ", {"GITHUB_TOKEN": self.TOKEN}, clear=True):
+            with patch("urllib.request.Request", side_effect=self._http_error(body)):
+                with capture_logs() as logs:
+                    result = await tool.execute(action="create_repo", name="test-repo")
+
+        logged = json.dumps(logs, default=str)
+        assert self.TOKEN not in logged
+        assert "[REDACTED]" in logged
+        assert self.TOKEN not in json.dumps(result, default=str)
+        assert "[REDACTED]" in result["error"]
+
+    def test_redact_token_masks_headers_and_token_shapes(self):
+        text = _redact_token(
+            f"Authorization: Bearer {self.TOKEN}; Bearer abc.def-123; token=xyz789"
+        )
+        assert self.TOKEN not in text
+        assert "Bearer [REDACTED]" in text
+        assert text.count("[REDACTED]") >= 2
+        assert _redact_token("") == ""
+        assert _redact_token("plain error") == "plain error"
