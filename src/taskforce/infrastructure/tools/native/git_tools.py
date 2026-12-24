@@ -8,6 +8,7 @@ Migrated from Agent V2 with full preservation of functionality.
 import asyncio
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -17,6 +18,31 @@ import structlog
 
 from taskforce.core.domain.errors import ToolError, tool_error_payload
 from taskforce.core.interfaces.tools import ApprovalRiskLevel, ToolProtocol
+
+_AUTHORIZATION_RE = re.compile(
+    r"(?i)(authorization\s*[:=]\s*['\"]?(?:bearer|token)\s+)[^\s'\",;}]+"
+)
+_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=\-]+")
+_GH_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,})\b")
+
+
+def _redact_token(text: str, token: str | None = None) -> str:
+    """Mask GitHub tokens in error text before it reaches logs or results.
+
+    HTTP error bodies, exception strings and URL error reasons can echo the
+    request headers. The Authorization header carries the token, so every
+    such text is scrubbed here. Never format or log the Request object
+    itself: its headers include the credential.
+    """
+    if not text:
+        return text
+    redacted = str(text)
+    if token:
+        redacted = redacted.replace(token, "[REDACTED]")
+    redacted = _AUTHORIZATION_RE.sub(lambda m: f"{m.group(1)}[REDACTED]", redacted)
+    redacted = _BEARER_RE.sub(lambda m: f"{m.group(1)}[REDACTED]", redacted)
+    redacted = _GH_TOKEN_RE.sub("[REDACTED]", redacted)
+    return redacted
 
 
 class GitTool(ToolProtocol):
@@ -75,7 +101,10 @@ class GitTool(ToolProtocol):
                     "type": "string",
                     "description": "Remote URL (for remote/clone operations)",
                 },
-                "branch": {"type": "string", "description": "Branch name (push, pull, checkout, log)"},
+                "branch": {
+                    "type": "string",
+                    "description": "Branch name (push, pull, checkout, log)",
+                },
                 "action": {
                     "type": "string",
                     "enum": ["add", "list", "set_url"],
@@ -302,9 +331,7 @@ class GitTool(ToolProtocol):
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    proc.communicate(), timeout=30
-                )
+                stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=30)
             except TimeoutError:
                 proc.kill()
                 await proc.communicate()
@@ -432,6 +459,7 @@ class GitHubTool(ToolProtocol):
             - error: str - Error message (if failed)
         """
         logger = structlog.get_logger().bind(tool=self.name, action=action)
+        token: str | None = None
         try:
             token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
             if not token:
@@ -465,11 +493,11 @@ class GitHubTool(ToolProtocol):
                         detail = e.read().decode("utf-8")
                     except Exception:
                         detail = str(e)
-                    return e.code, detail
+                    return e.code, _redact_token(detail, token)
                 except urllib.error.URLError as e:
-                    return 0, f"URLError: {e.reason}"
+                    return 0, _redact_token(f"URLError: {e.reason}", token)
                 except Exception as e:
-                    return -1, f"Exception: {type(e).__name__}: {e}"
+                    return -1, _redact_token(f"Exception: {type(e).__name__}: {e}", token)
 
             if action == "create_repo":
                 repo_name = kwargs.get("name")
@@ -577,6 +605,7 @@ class GitHubTool(ToolProtocol):
                 detail = e.read().decode("utf-8")
             except Exception:
                 detail = str(e)
+            detail = _redact_token(detail, token)
             logger.error("github_http_error", status=getattr(e, "code", None), detail=detail)
             tool_error = ToolError(
                 f"{self.name} failed: HTTPError {e.code}: {detail}",
@@ -587,17 +616,19 @@ class GitHubTool(ToolProtocol):
                 tool_error, extra={"response_status": getattr(e, "code", None)}
             )
         except urllib.error.URLError as e:
-            logger.error("github_url_error", reason=getattr(e, "reason", None))
+            reason = _redact_token(getattr(e, "reason", None), token)
+            logger.error("github_url_error", reason=reason)
             tool_error = ToolError(
-                f"{self.name} failed: URLError: {e.reason}",
+                f"{self.name} failed: URLError: {reason}",
                 tool_name=self.name,
-                details={"action": action, "reason": getattr(e, "reason", None)},
+                details={"action": action, "reason": reason},
             )
             return tool_error_payload(tool_error)
         except Exception as e:
-            logger.error("github_execute_exception", error=str(e))
+            error_text = _redact_token(str(e), token)
+            logger.error("github_execute_exception", error=error_text)
             tool_error = ToolError(
-                f"{self.name} failed: {e}",
+                f"{self.name} failed: {error_text}",
                 tool_name=self.name,
                 details={"action": action},
             )
